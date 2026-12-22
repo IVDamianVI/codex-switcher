@@ -80,6 +80,62 @@ fn captures_refreshes_and_switches_profiles() {
 }
 
 #[test]
+fn rename_preserves_login_and_tracks_the_active_profile() {
+    let home = isolated_home();
+    let auth = home.join(".codex/auth.json");
+    let profiles = home.join(".codex-switcher/profiles");
+    let active = home.join(".codex-switcher/active");
+    assert!(run(&home, &["init"]).status.success());
+    fs::write(&auth, b"personal").unwrap();
+    assert!(run(&home, &["add", "personal"]).status.success());
+    fs::write(&auth, b"refreshed").unwrap();
+    fs::write(profiles.join("work.json"), b"work").unwrap();
+
+    assert!(run(&home, &["rename", "work", "office"]).status.success());
+    assert!(!profiles.join("work.json").exists());
+    assert_eq!(fs::read_to_string(&active).unwrap(), "personal\n");
+    assert!(run(&home, &["rename", "personal", "home"]).status.success());
+    assert!(!profiles.join("personal.json").exists());
+    assert_eq!(fs::read(&auth).unwrap(), b"refreshed");
+    assert_eq!(fs::read_to_string(&active).unwrap(), "home\n");
+    assert!(run(&home, &["rename", "home", "Home"]).status.success());
+    assert_eq!(fs::read_to_string(&active).unwrap(), "Home\n");
+    assert!(run(&home, &["use", "office"]).status.success());
+    assert_eq!(fs::read(&auth).unwrap(), b"work");
+    assert_eq!(fs::read(profiles.join("Home.json")).unwrap(), b"refreshed");
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn rename_rejects_conflicts_missing_profiles_and_invalid_names() {
+    let home = isolated_home();
+    let profiles = home.join(".codex-switcher/profiles");
+    assert!(run(&home, &["init"]).status.success());
+    fs::write(home.join(".codex/auth.json"), b"personal").unwrap();
+    assert!(run(&home, &["add", "personal"]).status.success());
+    fs::write(profiles.join("work.json"), b"work").unwrap();
+    for (old, new, code) in [
+        ("personal", "work", 4),
+        ("personal", "personal", 4),
+        ("missing", "new", 4),
+        ("../bad", "new", 2),
+        ("personal", "../bad", 2),
+    ] {
+        assert_eq!(exit_code(&run(&home, &["rename", old, new])), code);
+    }
+    assert_eq!(
+        fs::read(profiles.join("personal.json")).unwrap(),
+        b"personal"
+    );
+    assert_eq!(fs::read(profiles.join("work.json")).unwrap(), b"work");
+    assert_eq!(
+        fs::read(home.join(".codex-switcher/active")).unwrap(),
+        b"personal\n"
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn failed_login_restores_previous_authentication() {
     let home = isolated_home();
     let auth = home.join(".codex/auth.json");
@@ -370,7 +426,7 @@ fn doctor_json_is_machine_readable_even_when_checks_fail() {
         serde_json::from_slice(&output.stdout).expect("doctor should be JSON");
     assert_eq!(document["schema_version"], 1);
     assert_eq!(document["healthy"], false);
-    assert_eq!(document["checks"].as_array().map(Vec::len), Some(4));
+    assert_eq!(document["checks"].as_array().map(Vec::len), Some(5));
 
     fs::remove_dir_all(home).expect("test home should be removed");
 }
@@ -480,6 +536,7 @@ fn completion_supports_all_shells_and_dynamic_profiles() {
         let output = run(&home, &["completion", shell]);
         assert_eq!(exit_code(&output), 0, "completion failed for {shell}");
         let completion = String::from_utf8(output.stdout).expect("completion should be UTF-8");
+        assert!(completion.contains("rename"));
         assert!(
             completion.contains("personal"),
             "missing profile for {shell}"

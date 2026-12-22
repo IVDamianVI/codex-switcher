@@ -1,3 +1,5 @@
+mod resources;
+
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -145,6 +147,24 @@ impl Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Manage global agent skills, independent of account profiles.
+    Skills {
+        #[command(subcommand)]
+        command: resources::SkillCommand,
+    },
+    /// Manage global MCP connections, independent of account profiles.
+    Mcp {
+        #[command(subcommand)]
+        command: resources::McpCommand,
+    },
+    /// Publish managed resources to Codex and prepare a JetBrains export.
+    Sync {
+        #[arg(long)]
+        dry_run: bool,
+        /// Restore a resource transaction backup, refusing conflicting later edits.
+        #[arg(long)]
+        restore: Option<PathBuf>,
+    },
     /// Print the installed codex-switcher version.
     Version,
     /// Configure file-based Codex credentials and initialize profile storage.
@@ -201,6 +221,12 @@ enum Commands {
         /// Select regular text or minimal prompt output.
         #[arg(long, value_enum, default_value_t = CurrentFormat::Text, conflicts_with = "json")]
         format: CurrentFormat,
+    },
+    /// Rename a saved profile without changing the current login.
+    Rename {
+        #[arg(value_name = "OLD_NAME")]
+        name: String,
+        new_name: String,
     },
     /// Delete a saved profile without logging out the active Codex account.
     #[command(alias = "rm")]
@@ -289,6 +315,12 @@ fn run(cli: Cli) -> Result<()> {
     let paths = Paths::discover()?;
 
     match command {
+        Some(Commands::Skills { command }) => resources::skills(&paths, command),
+        Some(Commands::Mcp { command }) => resources::mcp(&paths, command),
+        Some(Commands::Sync { dry_run, restore }) => match restore {
+            Some(backup) => resources::restore(&paths, &backup, dry_run),
+            None => resources::sync(&paths, dry_run),
+        },
         Some(Commands::Init) => initialize(&paths),
         Some(Commands::Add { name, force }) => capture(&paths, &name, force),
         Some(Commands::Login {
@@ -300,6 +332,7 @@ fn run(cli: Cli) -> Result<()> {
         Some(Commands::List { json }) => list(&paths, json),
         Some(Commands::Stats { name, period, json }) => stats(&paths, &name, period, json),
         Some(Commands::Current { json, format }) => current(&paths, json, format),
+        Some(Commands::Rename { name, new_name }) => rename(&paths, &name, &new_name),
         Some(Commands::Remove { name, force }) => remove(&paths, &name, force),
         Some(Commands::Doctor { json }) => doctor(&paths, json),
         Some(Commands::Completion { shell }) => completion(&paths, shell),
@@ -333,8 +366,10 @@ impl Paths {
             .unwrap_or_else(|| home.join(".codex-switcher"));
 
         Ok(Self {
-            codex_home,
-            switcher_home,
+            codex_home: std::path::absolute(codex_home)
+                .runtime(|| "cannot resolve CODEX_HOME".into())?,
+            switcher_home: std::path::absolute(switcher_home)
+                .runtime(|| "cannot resolve CODEX_SWITCHER_HOME".into())?,
         })
     }
 
@@ -644,6 +679,7 @@ struct Usage {
     daily_usage: Vec<DailyUsage>,
     daily_usage_available: bool,
     reset_credits: Option<u64>,
+    next_reset_credit_expires_at: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -770,6 +806,7 @@ struct StatsJson<'a> {
     current_streak_days: Option<u64>,
     longest_streak_days: Option<u64>,
     available_resets: Option<u64>,
+    next_reset_credit_expires_at: Option<String>,
     limits: LimitsJson,
     period_days: u64,
     daily_usage: Vec<DailyUsageJson>,
@@ -788,6 +825,7 @@ impl<'a> StatsJson<'a> {
             current_streak_days: usage.current_streak_days,
             longest_streak_days: usage.longest_streak_days,
             available_resets: usage.reset_credits,
+            next_reset_credit_expires_at: iso_timestamp(usage.next_reset_credit_expires_at),
             limits: LimitsJson::from_usage(usage),
             period_days,
             daily_usage: usage_for_period(&usage.daily_usage, today, period_days)
@@ -877,10 +915,7 @@ fn print_stats(name: &str, usage: &Usage, period_days: u64) {
             colors
         )
     );
-    let resets = usage
-        .reset_credits
-        .map(|count| count.to_string())
-        .unwrap_or_else(|| "—".to_owned());
+    let resets = format_available_resets(usage);
     let reset_color = if 0 == usage.reset_credits.unwrap_or(0) {
         ANSI_HINT
     } else {
@@ -1189,9 +1224,14 @@ impl QueryDirectory {
             std::process::id()
         ));
         secure_dir(&path)?;
+        let directory = Self { path };
+        let path = &directory.path;
         secure_copy(&paths.profile(name), &path.join("auth.json"))?;
         if paths.config().exists() {
-            secure_copy(&paths.config(), &path.join("config.toml"))?;
+            let original = fs::read_to_string(paths.config())
+                .runtime(|| "cannot read Codex configuration".into())?;
+            let filtered = resources::account_query_config(&original)?;
+            atomic_write(&path.join("config.toml"), filtered.as_bytes(), 0o600)?;
         } else {
             atomic_write(
                 &path.join("config.toml"),
@@ -1199,7 +1239,7 @@ impl QueryDirectory {
                 0o600,
             )?;
         }
-        Ok(Self { path })
+        Ok(directory)
     }
 }
 
@@ -1216,6 +1256,7 @@ fn query_profile(paths: &Paths, name: &str) -> Result<Usage> {
         child: Command::new("codex")
             .arg("app-server")
             .env("CODEX_HOME", &query_dir.path)
+            .current_dir(&query_dir.path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1373,6 +1414,40 @@ fn parse_usage(account: &Value, rate_limits: &Value) -> Usage {
         reset_credits: rate_limits
             .pointer("/rateLimitResetCredits/availableCount")
             .and_then(Value::as_u64),
+        next_reset_credit_expires_at: next_reset_credit_expiry(rate_limits),
+    }
+}
+
+// Credit details can be incomplete: this is the earliest known expiry only.
+fn next_reset_credit_expiry(rate_limits: &Value) -> Option<i64> {
+    let summary = rate_limits.get("rateLimitResetCredits")?;
+    if 0 == summary.get("availableCount")?.as_u64()? {
+        return None;
+    }
+    summary
+        .get("credits")?
+        .as_array()?
+        .iter()
+        .filter(|credit| Some("available") == credit.get("status").and_then(Value::as_str))
+        .filter_map(|credit| credit.get("expiresAt").and_then(Value::as_i64))
+        .filter(|timestamp| Local.timestamp_opt(*timestamp, 0).single().is_some())
+        .min()
+}
+
+fn format_available_resets(usage: &Usage) -> String {
+    let count = usage
+        .reset_credits
+        .map(|count| count.to_string())
+        .unwrap_or_else(|| "—".to_owned());
+    match usage
+        .next_reset_credit_expires_at
+        .and_then(|timestamp| Local.timestamp_opt(timestamp, 0).single())
+    {
+        Some(expiry) => format!(
+            "{count} (next known expiry: {})",
+            expiry.format("%Y-%m-%d %H:%M %:z")
+        ),
+        None => count,
     }
 }
 
@@ -1695,6 +1770,44 @@ struct CurrentJson {
     profile: Option<String>,
 }
 
+fn rename(paths: &Paths, name: &str, new_name: &str) -> Result<()> {
+    validate_name(name)?;
+    validate_name(new_name)?;
+    let _lock = Lock::acquire(paths)?;
+    let source = paths.profile(name);
+    let destination = paths.profile(new_name);
+    // Use the spelling on disk so case-only renames work on macOS.
+    let names = profile_names(paths)?;
+    if !names.iter().any(|n| n == name) || !source.is_file() || source.is_symlink() {
+        return Err(AppError::profile(format!(
+            "profile '{name}' does not exist or is invalid"
+        )));
+    }
+    if names.iter().any(|n| n == new_name)
+        || (!name.eq_ignore_ascii_case(new_name)
+            && (destination.exists() || destination.is_symlink()))
+    {
+        return Err(AppError::profile(format!(
+            "profile '{new_name}' already exists"
+        )));
+    }
+    let active = read_active(paths)?;
+    fs::rename(&source, &destination)
+        .map_err(|error| AppError::profile(format!("cannot rename profile '{name}': {error}")))?;
+    if active.as_deref() == Some(name)
+        && let Err(error) = write_active(paths, Some(new_name))
+    {
+        fs::rename(&destination, &source).map_err(|rollback| {
+            AppError::runtime(format!(
+                "{error}; cannot restore profile '{name}' from '{new_name}': {rollback}"
+            ))
+        })?;
+        return Err(error);
+    }
+    print_success(&format!("Renamed profile '{name}' to '{new_name}'."));
+    Ok(())
+}
+
 fn remove(paths: &Paths, name: &str, force: bool) -> Result<()> {
     validate_name(name)?;
     let _lock = Lock::acquire(paths)?;
@@ -1760,6 +1873,11 @@ fn doctor(paths: &Paths, json_output: bool) -> Result<()> {
             ok: codex_ok,
             message: "codex executable is available",
         },
+        DoctorCheck {
+            name: "global_resources",
+            ok: resources::healthy(paths),
+            message: "global skills and MCP publications match their managed registry",
+        },
     ];
     let healthy = checks.iter().all(|check| check.ok);
 
@@ -1789,7 +1907,7 @@ fn doctor(paths: &Paths, json_output: bool) -> Result<()> {
 struct DoctorJson {
     schema_version: u64,
     healthy: bool,
-    checks: [DoctorCheck; 4],
+    checks: [DoctorCheck; 5],
 }
 
 #[derive(Serialize)]
@@ -1991,12 +2109,13 @@ fn completion(paths: &Paths, shell: SupportedShell) -> Result<()> {
     let mut command = add_profile_completions(command, "use", &names);
     command = add_profile_completions(command, "stats", &names);
     command = add_profile_completions(command, "remove", &names);
+    command = add_profile_completions(command, "rename", &names);
     let name = command.get_name().to_owned();
     let generator: Shell = shell.into();
     generate(generator, &mut command, name, &mut io::stdout());
     if SupportedShell::Fish == shell && !names.is_empty() {
         println!(
-            "complete -c codex-switcher -n '__fish_seen_subcommand_from use switch stats remove rm' -f -a '{}'",
+            "complete -c codex-switcher -n '__fish_seen_subcommand_from use switch stats remove rm rename' -f -a '{}'",
             names.join(" ")
         );
     }
@@ -2140,6 +2259,59 @@ fn parse_period_value(value: &str) -> std::result::Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_credit_expiry_uses_earliest_available_valid_detail() {
+        let usage = parse_usage(
+            &json!({}),
+            &json!({
+                "rateLimitResetCredits": { "availableCount": 8, "credits": [
+                    { "status": "available", "expiresAt": 1_893_888_000_i64 },
+                    { "status": "redeemed", "expiresAt": 1 },
+                    { "status": "redeeming", "expiresAt": 2 },
+                    { "status": "unknown", "expiresAt": 3 },
+                    { "expiresAt": 4 },
+                    { "status": "available", "expiresAt": null },
+                    { "status": "available", "expiresAt": "invalid" },
+                    { "status": "available", "expiresAt": i64::MAX },
+                    { "status": "available", "expiresAt": 1_893_456_000_i64 }
+                ] }
+            }),
+        );
+        assert_eq!(usage.reset_credits, Some(8));
+        assert_eq!(usage.next_reset_credit_expires_at, Some(1_893_456_000));
+        let expiry = Local.timestamp_opt(1_893_456_000, 0).single().unwrap();
+        assert_eq!(
+            format_available_resets(&usage),
+            format!(
+                "8 (next known expiry: {})",
+                expiry.format("%Y-%m-%d %H:%M %:z")
+            )
+        );
+        let output = serde_json::to_value(StatsJson::new("test", &usage, 7)).unwrap();
+        assert_eq!(
+            output["next_reset_credit_expires_at"],
+            iso_timestamp(Some(1_893_456_000)).unwrap()
+        );
+    }
+
+    #[test]
+    fn reset_credit_expiry_is_optional() {
+        for summary in [
+            json!(null),
+            json!({"availableCount": 2}),
+            json!({"availableCount": 2, "credits": null}),
+            json!({"availableCount": 2, "credits": []}),
+            json!({"availableCount": 2, "credits": [{"status": "available", "expiresAt": null}]}),
+            json!({"availableCount": 0, "credits": [{"status": "available", "expiresAt": 123}]}),
+        ] {
+            let usage = parse_usage(&json!({}), &json!({"rateLimitResetCredits": summary}));
+            assert_eq!(usage.next_reset_credit_expires_at, None);
+            assert!(!format_available_resets(&usage).contains("expiry"));
+            let output = serde_json::to_value(StatsJson::new("test", &usage, 7)).unwrap();
+            assert!(output["next_reset_credit_expires_at"].is_null());
+        }
+    }
 
     #[test]
     fn profile_names_are_restricted() {
